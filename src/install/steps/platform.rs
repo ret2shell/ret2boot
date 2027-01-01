@@ -126,10 +126,18 @@ const PATCHED_PLATFORM_VOLUME_MOUNTS: &str = r#"          volumeMounts:
               mountPath: /etc/ret2shell/blocked.txt
               subPath: blocked.txt
               readOnly: true
-            - name: license
+"#;
+const PATCHED_PLATFORM_LICENSE_MOUNT: &str = r#"            - name: license
               mountPath: /etc/ret2shell/license
               subPath: license
               readOnly: true
+"#;
+const PATCHED_PLATFORM_LICENSE_VOLUME: &str = r#"        - name: license
+          secret:
+            secretName: {{ include "ret2shell.platformConfigSecretName" . }}
+            items:
+              - key: license
+                path: license
 "#;
 const PATCHED_PLATFORM_VOLUMES: &str = r#"      volumes:
         - name: frontend
@@ -2080,11 +2088,12 @@ fn sync_platform_config_secret(
   license_content: Option<&str>,
 ) -> Result<bool> {
   let current = read_platform_config_secret(ctx, cluster_access)?;
-  if current.as_ref()
-    == Some(&(
-      config_toml.to_string(),
-      license_content.unwrap_or("").to_string(),
-    ))
+  if object_has_helm_keep_annotation(ctx, cluster_access, "secret", PLATFORM_CONFIG_SECRET_NAME)?
+    && current.as_ref()
+      == Some(&(
+        config_toml.to_string(),
+        license_content.unwrap_or("").to_string(),
+      ))
   {
     return Ok(false);
   }
@@ -2109,7 +2118,7 @@ fn read_platform_config_secret(
     PLATFORM_NAMESPACE,
     "secret",
     PLATFORM_CONFIG_SECRET_NAME,
-    "{{index .data \"license\" | base64decode}}",
+    "{{with index .data \"license\"}}{{. | base64decode}}{{end}}",
   )?;
 
   let Some(config_toml) = config_toml else {
@@ -2120,6 +2129,20 @@ fn read_platform_config_secret(
   }
 
   Ok(Some((config_toml, license.unwrap_or_default())))
+}
+
+fn object_has_helm_keep_annotation(
+  ctx: &StepExecutionContext<'_>, cluster_access: &ClusterAccess, resource: &str, name: &str,
+) -> Result<bool> {
+  let value = cluster_access.capture_namespaced_object_template(
+    ctx,
+    PLATFORM_NAMESPACE,
+    resource,
+    name,
+    "{{with .metadata.annotations}}{{index . \"helm.sh/resource-policy\"}}{{end}}",
+  )?;
+
+  Ok(value.as_deref().map(str::trim) == Some("keep"))
 }
 
 fn apply_platform_config_secret(
@@ -2136,7 +2159,10 @@ fn apply_platform_config_secret(
 fn render_platform_config_secret_manifest(
   config_toml: &str, license_content: Option<&str>,
 ) -> String {
-  let mut string_data = format!("stringData:\n  {}:\n", yaml_quote(PLATFORM_CONFIG_TOML_KEY));
+  let mut string_data = format!(
+    "stringData:\n  {}: |\n",
+    yaml_quote(PLATFORM_CONFIG_TOML_KEY)
+  );
   for line in config_toml.trim_end_matches('\n').split('\n') {
     string_data.push_str("    ");
     string_data.push_str(line);
@@ -2154,7 +2180,7 @@ fn render_platform_config_secret_manifest(
   }
 
   format!(
-    "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {}\n  namespace: {}\ntype: Opaque\n{}",
+    "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    helm.sh/resource-policy: keep\ntype: Opaque\n{}",
     PLATFORM_CONFIG_SECRET_NAME, PLATFORM_NAMESPACE, string_data
   )
 }
@@ -2169,12 +2195,18 @@ fn sync_platform_blocked_configmap(
     PLATFORM_BLOCKED_CONFIGMAP_NAME,
     "{{index .data \"blocked.txt\"}}",
   )?;
-  if current.as_deref() == Some(blocked_content) {
+  if object_has_helm_keep_annotation(
+    ctx,
+    cluster_access,
+    "configmap",
+    PLATFORM_BLOCKED_CONFIGMAP_NAME,
+  )? && current.as_deref() == Some(blocked_content)
+  {
     return Ok(false);
   }
 
   let manifest = format!(
-    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {}\n  namespace: {}\ndata:\n  blocked.txt: |\n",
+    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    helm.sh/resource-policy: keep\ndata:\n  blocked.txt: |\n",
     PLATFORM_BLOCKED_CONFIGMAP_NAME, PLATFORM_NAMESPACE
   );
   let mut manifest = manifest;
@@ -2403,7 +2435,9 @@ fn prepare_patched_chart(
   let platform_template_path = format!("{BACKEND_CHART_DIR}/templates/platform.yaml");
   let original_template = read_privileged_text_file(ctx, &platform_template_path)?
     .ok_or_else(|| anyhow!("the extracted ret2shell chart is missing `templates/platform.yaml`"))?;
-  let patched_template = patch_platform_chart_template(&original_template)?;
+  let include_license = load_reference_config_files()?.license_content.is_some();
+  let patched_template =
+    patch_platform_chart_template_with_license(&original_template, include_license)?;
   let _ = sync_managed_text_file(ctx, &platform_template_path, &patched_template, "644")?;
   patch_postgresql_chart_templates(ctx)?;
 
@@ -2413,18 +2447,39 @@ fn prepare_patched_chart(
   })
 }
 
+#[cfg(test)]
 fn patch_platform_chart_template(contents: &str) -> Result<String> {
+  patch_platform_chart_template_with_license(contents, true)
+}
+
+fn patch_platform_chart_template_with_license(
+  contents: &str, include_license: bool,
+) -> Result<String> {
+  let volume_mounts = if include_license {
+    format!("{PATCHED_PLATFORM_VOLUME_MOUNTS}{PATCHED_PLATFORM_LICENSE_MOUNT}")
+  } else {
+    PATCHED_PLATFORM_VOLUME_MOUNTS.to_string()
+  };
+  let volumes = if include_license {
+    PATCHED_PLATFORM_VOLUMES.replacen(
+      "        - name: config\n",
+      &format!("{PATCHED_PLATFORM_LICENSE_VOLUME}        - name: config\n"),
+      1,
+    )
+  } else {
+    PATCHED_PLATFORM_VOLUMES.to_string()
+  };
   let patched = replace_first_block(
     contents,
     PLATFORM_TEMPLATE_VOLUME_MOUNTS_MARKER,
     PLATFORM_TEMPLATE_RESOURCES_MARKER,
-    PATCHED_PLATFORM_VOLUME_MOUNTS,
+    &volume_mounts,
   )?;
   let patched = replace_first_block(
     &patched,
     PLATFORM_TEMPLATE_VOLUMES_MARKER,
     PLATFORM_TEMPLATE_NODE_SELECTOR_MARKER,
-    PATCHED_PLATFORM_VOLUMES,
+    &volumes,
   )?;
 
   replace_first_block(
@@ -3515,6 +3570,10 @@ fn render_chart_artifacts(
       PLATFORM_NAMESPACE.to_string(),
       "-f".to_string(),
       PLATFORM_VALUES_DEST.to_string(),
+      "--set".to_string(),
+      "platform.config.existingSecret=".to_string(),
+      "--set".to_string(),
+      "platform.blocked.existingConfigMap=".to_string(),
     ],
     helm_envs,
   )?;
@@ -4989,6 +5048,7 @@ spec:\n\
     assert!(patched.contains("secretName: {{ include \"ret2shell.platformConfigSecretName\" . }}"));
     assert!(patched.contains("name: {{ include \"ret2shell.platformBlockedConfigMapName\" . }}"));
     assert!(patched.contains("mountPath: /etc/ret2shell/license"));
+    assert!(patched.contains("        - name: license\n          secret:\n"));
     assert!(!patched.contains("backend-config"));
     assert!(!patched.contains("/srv/ret2shell/backend/config"));
     assert!(patched.contains("desired_version=\"{{ .Chart.Version }}\""));
@@ -4998,6 +5058,61 @@ spec:\n\
     assert!(!patched.contains("current_version="));
     assert!(!patched.contains("name: config-sync"));
     assert!(!patched.contains("name: generated-config"));
+  }
+
+  #[test]
+  fn patch_platform_chart_template_omits_license_mount_without_license_file() {
+    let original = "\
+spec:\n\
+      containers:\n\
+        - name: platform\n\
+          image: example\n\
+          volumeMounts:\n\
+            - name: data\n\
+              mountPath: /var/lib/ret2shell\n\
+          {{- with .Values.platform.resources }}\n\
+          resources:\n\
+            {}\n\
+          {{- end }}\n\
+      volumes:\n\
+        - name: config\n\
+          secret:\n\
+            secretName: ret2shell-config\n\
+      {{- with .Values.platform.nodeSelector }}\n\
+      nodeSelector:\n\
+        {}\n\
+      {{- end }}\n";
+    let patched =
+      patch_platform_chart_template_with_license(original, false).expect("template patch succeeds");
+
+    assert!(!patched.contains("/etc/ret2shell/license"));
+    assert!(!patched.contains("- name: license"));
+  }
+
+  #[test]
+  fn render_platform_config_secret_manifest_is_valid_yaml_and_kept_by_helm() {
+    let manifest = render_platform_config_secret_manifest(
+      "[auth]\nsigning_key = \"example\"\n",
+      Some("license text"),
+    );
+    let document: YamlValue = serde_yaml::from_str(&manifest).expect("manifest should parse");
+
+    assert_eq!(
+      document["metadata"]["name"].as_str(),
+      Some("ret2shell-config")
+    );
+    assert_eq!(
+      document["metadata"]["annotations"]["helm.sh/resource-policy"].as_str(),
+      Some("keep")
+    );
+    assert_eq!(
+      document["stringData"]["config.toml"].as_str(),
+      Some("[auth]\nsigning_key = \"example\"\n")
+    );
+    assert_eq!(
+      document["stringData"]["license"].as_str(),
+      Some("license text")
+    );
   }
 
   #[test]

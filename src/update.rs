@@ -271,7 +271,17 @@ impl Ret2ShellChartManager {
       .fetch_latest_release(&self.client)?
       .ok_or_else(|| anyhow!("no published ret2shell release chart is available"))?;
     let version = release.version.to_string();
-    let chart_name = format!("ret2shell-{version}.tgz");
+    let legacy_chart_name = format!("ret2shell-{version}.tgz");
+    let helm_chart_name = format!("helm-chart-{version}.tgz");
+    let chart_name = [legacy_chart_name.as_str(), helm_chart_name.as_str()]
+      .into_iter()
+      .find(|name| release.asset_named(name).is_some())
+      .map(str::to_string)
+      .ok_or_else(|| {
+        anyhow!(
+          "latest ret2shell release is missing chart asset `{legacy_chart_name}` or `{helm_chart_name}`"
+        )
+      })?;
     let checksum_name = format!("{chart_name}.sha256");
     let chart_asset = release
       .asset_named(&chart_name)
